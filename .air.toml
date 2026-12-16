@@ -1,0 +1,9 @@
+root = "."
+tmp_dir = "tmp"
+
+[build]
+  cmd = "go build -o ./tmp/go-orchestrator ./cmd/server"
+  bin = "./tmp/go-orchestrator"
+  include_ext = ["go"]
+  exclude_dir = ["tmp", ".git"]
+  delay = 300

@@ -1,0 +1,145 @@
+package orchestrator
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+
+	"github.com/azurlanebob/go-orchestrator/internal/linear"
+	"github.com/azurlanebob/go-orchestrator/internal/notifier"
+	"github.com/azurlanebob/go-orchestrator/internal/reviewer"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+)
+
+var orchTracer = otel.Tracer("azurlanebob/go-orchestrator")
+
+type Service struct {
+	linear             linear.Client
+	reviewer           reviewer.TicketReviewer
+	notifier           notifier.Notifier
+	readyState         string
+	fallbackReadyState string
+	logger             *slog.Logger
+}
+
+func NewService(
+	linearClient linear.Client,
+	ticketReviewer reviewer.TicketReviewer,
+	notifySink notifier.Notifier,
+	readyState string,
+	fallbackReadyState string,
+	logger *slog.Logger,
+) *Service {
+	return &Service{
+		linear:             linearClient,
+		reviewer:           ticketReviewer,
+		notifier:           notifySink,
+		readyState:         readyState,
+		fallbackReadyState: fallbackReadyState,
+		logger:             logger,
+	}
+}
+
+// ReviewCreatedIssue runs asynchronously in a background Goroutine after HTTP 200 is returned.
+func (s *Service) ReviewCreatedIssue(ctx context.Context, ticket reviewer.Ticket) error {
+	ctx, span := orchTracer.Start(ctx, "orchestrator.review_ticket", trace.WithSpanKind(trace.SpanKindInternal))
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("linear.issue_id", ticket.ID),
+		attribute.String("linear.identifier", ticket.Identifier),
+		attribute.String("linear.team_id", ticket.TeamID),
+	)
+
+	revCtx, revSpan := orchTracer.Start(ctx, "llm.review_ticket", trace.WithSpanKind(trace.SpanKindClient))
+	res, err := s.reviewer.ReviewTicket(revCtx, ticket)
+	if err != nil {
+		revSpan.RecordError(err)
+		revSpan.SetStatus(codes.Error, err.Error())
+		revSpan.End()
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	revSpan.SetAttributes(attribute.Bool("review.sufficient", res.Sufficient))
+	revSpan.End()
+
+	comment := formatComment(res, s.readyState, s.fallbackReadyState)
+
+	cCtx, cSpan := orchTracer.Start(ctx, "linear.add_comment", trace.WithSpanKind(trace.SpanKindClient))
+	if err := s.linear.AddComment(cCtx, ticket.ID, comment); err != nil {
+		cSpan.RecordError(err)
+		cSpan.SetStatus(codes.Error, err.Error())
+		cSpan.End()
+		span.RecordError(err)
+		return err
+	}
+	cSpan.End()
+
+	if res.Sufficient && ticket.TeamID != "" {
+		stCtx, stSpan := orchTracer.Start(ctx, "linear.promote_state", trace.WithSpanKind(trace.SpanKindClient))
+		stateID, matched, err := s.linear.FindStateID(stCtx, ticket.TeamID, s.readyState, s.fallbackReadyState)
+		if err != nil {
+			stSpan.RecordError(err)
+			if s.logger != nil {
+				s.logger.Warn("linear.find_state_failed", "issue", ticket.Identifier, "error", err.Error())
+			}
+		} else if stateID != "" {
+			stSpan.SetAttributes(attribute.String("linear.target_state", matched))
+			if err := s.linear.UpdateIssueState(stCtx, ticket.ID, stateID); err != nil {
+				stSpan.RecordError(err)
+				if s.logger != nil {
+					s.logger.Warn("linear.update_state_failed", "issue", ticket.Identifier, "error", err.Error())
+				}
+			} else if s.logger != nil {
+				s.logger.Info("linear.issue_promoted", "issue", ticket.Identifier, "state", matched)
+			}
+		}
+		stSpan.End()
+	}
+
+	if s.notifier != nil {
+		statusLabel := "⚠️ 需補充細節"
+		if res.Sufficient {
+			statusLabel = "✅ 已通過 AI 技術審查"
+		}
+		_ = s.notifier.Notify(ctx, fmt.Sprintf("[AI Orchestrator] %s %s (%s)\n%s",
+			statusLabel, ticket.Identifier, ticket.Title, res.Summary))
+	}
+
+	if s.logger != nil {
+		s.logger.Info("orchestrator.review_completed",
+			"issue", ticket.Identifier,
+			"sufficient", res.Sufficient,
+		)
+	}
+	return nil
+}
+
+func formatComment(res reviewer.ReviewResult, readyState, fallbackState string) string {
+	var sb strings.Builder
+	if res.Sufficient {
+		sb.WriteString("### ✅ AI Orchestrator 技術審查通過\n\n")
+		sb.WriteString(res.Summary + "\n\n")
+		if len(res.SuggestedPlan) > 0 {
+			sb.WriteString("**建議實作步驟：**\n")
+			for _, step := range res.SuggestedPlan {
+				sb.WriteString("- " + step + "\n")
+			}
+		}
+		sb.WriteString(fmt.Sprintf("\n> 已自動將狀態推進至 `%s`（或團隊對應狀態 `%s`），可進入開發階段。", readyState, fallbackState))
+	} else {
+		sb.WriteString("### 🤖 AI Orchestrator 需求澄清建議\n\n")
+		sb.WriteString(res.Summary + "\n\n")
+		if len(res.MissingDetails) > 0 {
+			sb.WriteString("**建議補充以下技術細節，以利進入自動開發：**\n")
+			for _, item := range res.MissingDetails {
+				sb.WriteString("- [ ] " + item + "\n")
+			}
+		}
+	}
+	return sb.String()
+}
