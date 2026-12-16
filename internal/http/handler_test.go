@@ -345,4 +345,30 @@ func TestQueueModeDelegatesIssueAndCommentToAntigravityWithoutLLM(t *testing.T) 
 	if !types[queue.TaskReviewIssue] || !types[queue.TaskReplyComment] {
 		t.Fatalf("expected review_issue & reply_comment, got %+v", types)
 	}
+
+	// 3. Human reply on an "In Progress" (started) issue MUST ALSO be queued (e.g. CI failure feedback)
+	lin.mu.Lock()
+	lin.issueDetails.StateName = "In Progress"
+	lin.issueDetails.StateType = "started"
+	lin.mu.Unlock()
+	inProgComment := []byte(`{"action":"create","type":"Comment","data":{"id":"c-100","issueId":"iss-5","body":"CI 失敗了，幫我檢查一下"}}`)
+	req3 := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(inProgComment))
+	req3.Header.Set("Linear-Signature", signBody(inProgComment, "my-secret"))
+	rec3 := httptest.NewRecorder()
+	h.Routes().ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec3.Code)
+	}
+	deadline2 := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline2) {
+		n, _ := memQ.Length(context.Background())
+		if n == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t3, _ := memQ.Pop(context.Background())
+	if t3 == nil || t3.TaskType != queue.TaskReplyComment || t3.CommentID != "c-100" {
+		t.Fatalf("expected In Progress human comment to be queued, got %+v", t3)
+	}
 }

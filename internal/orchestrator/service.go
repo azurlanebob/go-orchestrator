@@ -118,9 +118,10 @@ func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentID, co
 		attribute.String("linear.state_type", issue.StateType),
 	)
 
-	// Skip PM re-review once an issue is already In Progress, Done, or Canceled.
+	// Skip comment handling only once an issue is Done or Canceled.
+	// Comments on "In Progress" / "In Review" issues are forwarded to Antigravity (e.g. CI failures or PR review feedback).
 	switch strings.ToLower(issue.StateType) {
-	case "started", "completed", "canceled":
+	case "completed", "canceled":
 		if s.logger != nil {
 			s.logger.Info("orchestrator.comment_skipped_state", "issue", issue.Identifier, "state", issue.StateName)
 		}
