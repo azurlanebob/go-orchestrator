@@ -32,6 +32,10 @@ type Config struct {
 	SlackWebhookURL          string
 	NewRelicLicenseKey       string
 	OtelEndpoint             string
+	RedisSentinelHosts       []string
+	RedisMasterName          string
+	RedisPassword            string
+	DevQueueKey              string
 }
 
 func Load() Config {
@@ -74,6 +78,15 @@ func Load() Config {
 		})
 	}
 
+	var sentinels []string
+	for _, raw := range strings.Split(os.Getenv("REDIS_SENTINEL_HOSTS"), ",") {
+		host := strings.TrimSpace(raw)
+		host = strings.TrimPrefix(host, "tcp://")
+		if host != "" {
+			sentinels = append(sentinels, host)
+		}
+	}
+
 	return Config{
 		Port:                     getEnv("PORT", "8081"),
 		AppEnv:                   getEnv("APP_ENV", "production"),
@@ -90,6 +103,10 @@ func Load() Config {
 		SlackWebhookURL:          strings.TrimSpace(os.Getenv("SLACK_WEBHOOK_URL")),
 		NewRelicLicenseKey:       strings.TrimSpace(os.Getenv("NEW_RELIC_LICENSE_KEY")),
 		OtelEndpoint:             strings.TrimRight(getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.nr-data.net"), "/"),
+		RedisSentinelHosts:       sentinels,
+		RedisMasterName:          getEnv("REDIS_MASTER_NAME", "mymaster"),
+		RedisPassword:            os.Getenv("REDIS_PASSWORD"),
+		DevQueueKey:              getEnv("DEV_QUEUE_KEY", "azurlane:dev:queue"),
 	}
 }
 

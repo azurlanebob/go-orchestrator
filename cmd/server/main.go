@@ -16,6 +16,7 @@ import (
 	"github.com/azurlanebob/go-orchestrator/internal/linear"
 	"github.com/azurlanebob/go-orchestrator/internal/notifier"
 	"github.com/azurlanebob/go-orchestrator/internal/orchestrator"
+	"github.com/azurlanebob/go-orchestrator/internal/queue"
 	"github.com/azurlanebob/go-orchestrator/internal/reviewer"
 	"github.com/azurlanebob/go-orchestrator/internal/telemetry"
 )
@@ -71,10 +72,27 @@ func main() {
 		logger.Info("notifier.slack_enabled")
 	}
 
+	var devQueue queue.DevQueue
+	if len(cfg.RedisSentinelHosts) > 0 {
+		rq, err := queue.NewRedisSentinelQueue(cfg.RedisMasterName, cfg.RedisSentinelHosts, cfg.RedisPassword, cfg.DevQueueKey)
+		if err != nil {
+			logger.Warn("dev_queue.redis_connect_failed_using_memory", "error", err.Error())
+			devQueue = queue.NewMemoryQueue()
+		} else {
+			defer rq.Close()
+			devQueue = rq
+			logger.Info("dev_queue.redis_sentinel_connected", "master", cfg.RedisMasterName, "key", cfg.DevQueueKey)
+		}
+	} else {
+		devQueue = queue.NewMemoryQueue()
+		logger.Info("dev_queue.memory_enabled")
+	}
+
 	orchSvc := orchestrator.NewService(
 		linearClient,
 		rev,
 		notifySink,
+		devQueue,
 		cfg.LinearReadyState,
 		cfg.LinearFallbackReadyState,
 		logger,

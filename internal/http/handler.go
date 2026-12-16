@@ -4,14 +4,18 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/azurlanebob/go-orchestrator/internal/orchestrator"
+	"github.com/azurlanebob/go-orchestrator/internal/queue"
 	"github.com/azurlanebob/go-orchestrator/internal/reviewer"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -38,6 +42,8 @@ func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
 	mux.HandleFunc("POST /webhooks/linear", h.handleLinearWebhook)
+	mux.HandleFunc("GET /v1/dev-queue/status", h.handleDevQueueStatus)
+	mux.HandleFunc("POST /v1/dev-queue/pop", h.handleDevQueuePop)
 	return mux
 }
 
@@ -60,7 +66,14 @@ type linearWebhookPayload struct {
 		TeamID      string `json:"teamId"`
 		Title       string `json:"title"`
 		Description string `json:"description"`
+		BranchName  string `json:"branchName"`
+		State       struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+			Type string `json:"type"`
+		} `json:"state"`
 	} `json:"data"`
+	UpdatedFrom map[string]any `json:"updatedFrom"`
 }
 
 func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
@@ -102,7 +115,7 @@ func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 		attribute.String("linear.identifier", payload.Data.Identifier),
 	)
 
-	// Strictly return HTTP 200 within <1s and dispatch AI review asynchronously via Goroutine
+	// Stage 1: Issue created -> async AI PM review & comment
 	if payload.Type == "Issue" && payload.Action == "create" && payload.Data.ID != "" {
 		ticket := reviewer.Ticket{
 			ID:          payload.Data.ID,
@@ -122,11 +135,86 @@ func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
+	// Stage 2: Issue transitioned to "In Progress" -> enqueue into Redis Sentinel for Antigravity Auto-Dev
+	if payload.Type == "Issue" && payload.Action == "update" && payload.Data.ID != "" && isInProgressTransition(payload) {
+		task := queue.DevTask{
+			IssueID:     payload.Data.ID,
+			Identifier:  payload.Data.Identifier,
+			TeamID:      payload.Data.TeamID,
+			Title:       payload.Data.Title,
+			Description: payload.Data.Description,
+			URL:         payload.URL,
+			BranchName:  payload.Data.BranchName,
+		}
+		parentTrace := trace.ContextWithSpanContext(context.Background(), span.SpanContext())
+		go func() {
+			bgCtx, cancel := context.WithTimeout(parentTrace, 20*time.Second)
+			defer cancel()
+			if _, err := h.orch.EnqueueInProgressIssue(bgCtx, task); err != nil && h.logger != nil {
+				h.logger.Error("linear_webhook.async_enqueue_failed", "issue", task.Identifier, "error", err.Error())
+			}
+		}()
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"accepted": true,
 		"type":     payload.Type,
 		"action":   payload.Action,
 	})
+}
+
+func isInProgressTransition(p linearWebhookPayload) bool {
+	if p.UpdatedFrom == nil {
+		return false
+	}
+	if _, changed := p.UpdatedFrom["stateId"]; !changed {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(p.Data.State.Name), "In Progress") ||
+		strings.EqualFold(strings.TrimSpace(p.Data.State.Type), "started")
+}
+
+func (h *Handler) handleDevQueueStatus(w http.ResponseWriter, r *http.Request) {
+	if !h.isInternalOrAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	n, err := h.orch.DevQueueLength(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"queue_length": n})
+}
+
+func (h *Handler) handleDevQueuePop(w http.ResponseWriter, r *http.Request) {
+	if !h.isInternalOrAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	task, err := h.orch.PopDevTask(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"task": task})
+}
+
+func (h *Handler) isInternalOrAuthorized(r *http.Request) bool {
+	if secret := r.Header.Get("X-Orchestrator-Secret"); secret != "" && h.webhookSecret != "" {
+		if subtle.ConstantTimeCompare([]byte(secret), []byte(h.webhookSecret)) == 1 {
+			return true
+		}
+	}
+	if r.Header.Get("CF-Connecting-IP") != "" || r.Header.Get("X-Forwarded-For") != "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 func verifyLinearSignature(body []byte, sigHex, secret string) bool {

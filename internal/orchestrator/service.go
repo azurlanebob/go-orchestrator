@@ -8,6 +8,7 @@ import (
 
 	"github.com/azurlanebob/go-orchestrator/internal/linear"
 	"github.com/azurlanebob/go-orchestrator/internal/notifier"
+	"github.com/azurlanebob/go-orchestrator/internal/queue"
 	"github.com/azurlanebob/go-orchestrator/internal/reviewer"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -21,6 +22,7 @@ type Service struct {
 	linear             linear.Client
 	reviewer           reviewer.TicketReviewer
 	notifier           notifier.Notifier
+	devQueue           queue.DevQueue
 	readyState         string
 	fallbackReadyState string
 	logger             *slog.Logger
@@ -30,18 +32,73 @@ func NewService(
 	linearClient linear.Client,
 	ticketReviewer reviewer.TicketReviewer,
 	notifySink notifier.Notifier,
+	devQueue queue.DevQueue,
 	readyState string,
 	fallbackReadyState string,
 	logger *slog.Logger,
 ) *Service {
+	if devQueue == nil {
+		devQueue = queue.NewMemoryQueue()
+	}
 	return &Service{
 		linear:             linearClient,
 		reviewer:           ticketReviewer,
 		notifier:           notifySink,
+		devQueue:           devQueue,
 		readyState:         readyState,
 		fallbackReadyState: fallbackReadyState,
 		logger:             logger,
 	}
+}
+
+// EnqueueInProgressIssue pushes a Stage-2 development task to Redis Sentinel Queue when a Linear issue moves to "In Progress".
+func (s *Service) EnqueueInProgressIssue(ctx context.Context, task queue.DevTask) (bool, error) {
+	ctx, span := orchTracer.Start(ctx, "orchestrator.enqueue_in_progress", trace.WithSpanKind(trace.SpanKindInternal))
+	defer span.End()
+	span.SetAttributes(
+		attribute.String("linear.issue_id", task.IssueID),
+		attribute.String("linear.identifier", task.Identifier),
+	)
+
+	enqueued, err := s.devQueue.Enqueue(ctx, task)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return false, err
+	}
+	span.SetAttributes(attribute.Bool("queue.enqueued", enqueued))
+	if !enqueued {
+		if s.logger != nil {
+			s.logger.Info("orchestrator.dev_task_deduplicated", "issue", task.Identifier)
+		}
+		return false, nil
+	}
+
+	branchHint := task.BranchName
+	if branchHint == "" {
+		branchHint = "feature/" + strings.ToLower(task.Identifier)
+	}
+	comment := fmt.Sprintf("### 🚀 Antigravity 自動開發已排入佇列\n\n- **任務單號**：`%s` — %s\n- **佇列系統**：Redis Sentinel (`azurlane:dev:queue`)\n- **安全護欄**：Antigravity 領單後將建立分支 `%s`，於容器內完成測試並發起 Pull Request（絕不直推 `main` 或異動正式環境）。",
+		task.Identifier, task.Title, branchHint)
+
+	if err := s.linear.AddComment(ctx, task.IssueID, comment); err != nil && s.logger != nil {
+		s.logger.Warn("linear.enqueue_comment_failed", "issue", task.Identifier, "error", err.Error())
+	}
+	if s.notifier != nil {
+		_ = s.notifier.Notify(ctx, fmt.Sprintf("[AI Orchestrator] 🚀 %s (%s) 已進入 In Progress，已排入 Antigravity 自動開發佇列", task.Identifier, task.Title))
+	}
+	if s.logger != nil {
+		s.logger.Info("orchestrator.dev_task_enqueued", "issue", task.Identifier, "title", task.Title)
+	}
+	return true, nil
+}
+
+func (s *Service) PopDevTask(ctx context.Context) (*queue.DevTask, error) {
+	return s.devQueue.Pop(ctx)
+}
+
+func (s *Service) DevQueueLength(ctx context.Context) (int64, error) {
+	return s.devQueue.Length(ctx)
 }
 
 // ReviewCreatedIssue runs asynchronously in a background Goroutine after HTTP 200 is returned.
