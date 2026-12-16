@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -41,9 +42,24 @@ func main() {
 	linearClient := linear.NewGraphQLClient(cfg.LinearAPIKey)
 
 	var rev reviewer.TicketReviewer
-	if cfg.LLMBaseURL != "" && cfg.LLMAPIKey != "" {
-		rev = reviewer.NewOpenAICompatibleReviewer(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel)
-		logger.Info("reviewer.llm_enabled", "base_url", cfg.LLMBaseURL, "model", cfg.LLMModel)
+	if len(cfg.LLMEndpoints) > 0 {
+		chain := make([]reviewer.NamedReviewer, 0, len(cfg.LLMEndpoints))
+		names := make([]string, 0, len(cfg.LLMEndpoints))
+		for _, ep := range cfg.LLMEndpoints {
+			chain = append(chain, reviewer.NamedReviewer{
+				Name:     ep.Name,
+				Model:    ep.Model,
+				Reviewer: reviewer.NewOpenAICompatibleReviewer(ep.BaseURL, ep.APIKey, ep.Model),
+			})
+			names = append(names, fmt.Sprintf("%s(%s)", ep.Name, ep.Model))
+		}
+		if len(chain) == 1 {
+			rev = chain[0].Reviewer
+			logger.Info("reviewer.llm_enabled", "provider", chain[0].Name, "model", chain[0].Model)
+		} else {
+			rev = reviewer.NewFallbackReviewer(chain, cfg.LLMFallbackCooldown, logger)
+			logger.Info("reviewer.fallback_router_enabled", "chain", names, "cooldown_sec", int(cfg.LLMFallbackCooldown.Seconds()))
+		}
 	} else {
 		rev = reviewer.HeuristicReviewer{}
 		logger.Info("reviewer.heuristic_fallback_enabled")

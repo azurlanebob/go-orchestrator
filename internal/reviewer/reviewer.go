@@ -91,7 +91,11 @@ func (r *OpenAICompatibleReviewer) ReviewTicket(ctx context.Context, ticket Tick
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		return ReviewResult{}, fmt.Errorf("llm reviewer returned status %d", resp.StatusCode)
+		return ReviewResult{}, &ProviderHTTPError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: parseRetryAfterHeader(resp.Header),
+			Message:    "openai-compatible reviewer returned error",
+		}
 	}
 
 	var completion struct {

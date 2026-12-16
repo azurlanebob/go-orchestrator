@@ -1,9 +1,20 @@
 package config
 
 import (
+	"fmt"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 )
+
+type LLMProviderEndpoint struct {
+	Name    string
+	BaseURL string
+	APIKey  string
+	Model   string
+}
 
 type Config struct {
 	Port                     string
@@ -16,12 +27,53 @@ type Config struct {
 	LLMBaseURL               string
 	LLMAPIKey                string
 	LLMModel                 string
+	LLMEndpoints             []LLMProviderEndpoint
+	LLMFallbackCooldown      time.Duration
 	SlackWebhookURL          string
 	NewRelicLicenseKey       string
 	OtelEndpoint             string
 }
 
 func Load() Config {
+	cooldownSec := 300
+	if v := strings.TrimSpace(os.Getenv("LLM_FALLBACK_COOLDOWN_SEC")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 10 && parsed <= 3600 {
+			cooldownSec = parsed
+		}
+	}
+
+	primaryBase := strings.TrimRight(strings.TrimSpace(os.Getenv("LLM_BASE_URL")), "/")
+	primaryKey := strings.TrimSpace(os.Getenv("LLM_API_KEY"))
+	primaryModel := getEnv("LLM_MODEL", "qwen/qwen3.8-27b")
+
+	var endpoints []LLMProviderEndpoint
+	if primaryBase != "" && primaryKey != "" {
+		endpoints = append(endpoints, LLMProviderEndpoint{
+			Name:    getEnv("LLM_PROVIDER_NAME", inferProviderName(primaryBase, "primary")),
+			BaseURL: primaryBase,
+			APIKey:  primaryKey,
+			Model:   primaryModel,
+		})
+	}
+	for i := 1; i <= 5; i++ {
+		prefix := fmt.Sprintf("LLM_FALLBACK_%d_", i)
+		fbBase := strings.TrimRight(strings.TrimSpace(os.Getenv(prefix+"BASE_URL")), "/")
+		fbKey := strings.TrimSpace(os.Getenv(prefix + "API_KEY"))
+		if fbBase == "" || fbKey == "" {
+			continue
+		}
+		fbModel := strings.TrimSpace(os.Getenv(prefix + "MODEL"))
+		if fbModel == "" {
+			fbModel = primaryModel
+		}
+		endpoints = append(endpoints, LLMProviderEndpoint{
+			Name:    getEnv(prefix+"NAME", inferProviderName(fbBase, fmt.Sprintf("fallback-%d", i))),
+			BaseURL: fbBase,
+			APIKey:  fbKey,
+			Model:   fbModel,
+		})
+	}
+
 	return Config{
 		Port:                     getEnv("PORT", "8081"),
 		AppEnv:                   getEnv("APP_ENV", "production"),
@@ -30,12 +82,36 @@ func Load() Config {
 		LinearWebhookSecret:      strings.TrimSpace(os.Getenv("LINEAR_WEBHOOK_SECRET")),
 		LinearReadyState:         getEnv("LINEAR_READY_STATE", "Ready for Dev"),
 		LinearFallbackReadyState: getEnv("LINEAR_FALLBACK_READY_STATE", "Todo"),
-		LLMBaseURL:               strings.TrimRight(strings.TrimSpace(os.Getenv("LLM_BASE_URL")), "/"),
-		LLMAPIKey:                strings.TrimSpace(os.Getenv("LLM_API_KEY")),
-		LLMModel:                 getEnv("LLM_MODEL", "qwen/qwen3.8-27b"),
+		LLMBaseURL:               primaryBase,
+		LLMAPIKey:                primaryKey,
+		LLMModel:                 primaryModel,
+		LLMEndpoints:             endpoints,
+		LLMFallbackCooldown:      time.Duration(cooldownSec) * time.Second,
 		SlackWebhookURL:          strings.TrimSpace(os.Getenv("SLACK_WEBHOOK_URL")),
 		NewRelicLicenseKey:       strings.TrimSpace(os.Getenv("NEW_RELIC_LICENSE_KEY")),
 		OtelEndpoint:             strings.TrimRight(getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.nr-data.net"), "/"),
+	}
+}
+
+func inferProviderName(rawURL, fallback string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return fallback
+	}
+	host := strings.ToLower(u.Hostname())
+	switch {
+	case strings.Contains(host, "groq"):
+		return "groq"
+	case strings.Contains(host, "gptproto"):
+		return "gptproto"
+	case strings.Contains(host, "openrouter"):
+		return "openrouter"
+	case strings.Contains(host, "cerebras"):
+		return "cerebras"
+	case strings.Contains(host, "github"):
+		return "github-models"
+	default:
+		return host
 	}
 }
 
