@@ -14,6 +14,7 @@ import (
 	"time"
 
 	httpapi "github.com/azurlanebob/go-orchestrator/internal/http"
+	"github.com/azurlanebob/go-orchestrator/internal/linear"
 	"github.com/azurlanebob/go-orchestrator/internal/notifier"
 	"github.com/azurlanebob/go-orchestrator/internal/orchestrator"
 	"github.com/azurlanebob/go-orchestrator/internal/queue"
@@ -25,6 +26,13 @@ type mockLinear struct {
 	comments     []string
 	updatedState string
 	doneCh       chan struct{}
+	issueDetails linear.IssueDetails
+}
+
+func (m *mockLinear) GetIssueWithComments(_ context.Context, _ string) (linear.IssueDetails, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.issueDetails, nil
 }
 
 func (m *mockLinear) AddComment(_ context.Context, _, body string) error {
@@ -209,5 +217,74 @@ func TestLinearWebhookEnqueuesInProgressTransitionAndDeduplicates(t *testing.T) 
 	_ = json.Unmarshal(popRec2.Body.Bytes(), &popped2)
 	if popped2.Task != nil {
 		t.Fatalf("expected empty queue after deduplicated pop, got %+v", popped2.Task)
+	}
+}
+
+func TestLinearWebhookHandlesUserReplyAndIgnoresBotComments(t *testing.T) {
+	done := make(chan struct{})
+	lin := &mockLinear{
+		doneCh: done,
+		issueDetails: linear.IssueDetails{
+			ID:          "iss-5",
+			Identifier:  "BOB-5",
+			TeamID:      "team-1",
+			Title:       "玩家身份卡",
+			Description: "用身份卡取代強制職業選擇",
+			StateName:   "Todo",
+			StateType:   "unstarted",
+			Comments: []linear.CommentItem{
+				{ID: "c1", Body: "### 🤖 AI Orchestrator 需求澄清建議\n請補充資料庫結構", Author: "bot"},
+				{ID: "c2", Body: "資料庫用 TiDB JSON 欄位存，API 放 laravel-api", Author: "陳耀峰"},
+			},
+		},
+	}
+	rev := slowReviewer{
+		delay: 20 * time.Millisecond,
+		result: reviewer.ReviewResult{
+			Sufficient:    true,
+			Summary:       "已收到補充規格，可以動工",
+			SuggestedPlan: []string{"新增 player_cards JSON 欄位與 API"},
+		},
+	}
+	orch := orchestrator.NewService(lin, rev, notifier.NoopNotifier{}, queue.NewMemoryQueue(), "Ready for Dev", "Todo", nil)
+	h := httpapi.NewHandler(orch, "my-secret", nil)
+
+	// 1. Bot's own comment MUST be ignored (no infinite loop)
+	botPayload := []byte(`{"action":"create","type":"Comment","data":{"id":"c-bot","issueId":"iss-5","body":"### 🤖 AI Orchestrator 需求澄清建議\n\n<!-- ai-orchestrator-bot -->"}}`)
+	botReq := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(botPayload))
+	botReq.Header.Set("Linear-Signature", signBody(botPayload, "my-secret"))
+	botRec := httptest.NewRecorder()
+	h.Routes().ServeHTTP(botRec, botReq)
+	if botRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on bot comment, got %d", botRec.Code)
+	}
+	time.Sleep(60 * time.Millisecond)
+	lin.mu.Lock()
+	if len(lin.comments) != 0 {
+		lin.mu.Unlock()
+		t.Fatalf("expected bot comment to be ignored, got %d replies", len(lin.comments))
+	}
+	lin.mu.Unlock()
+
+	// 2. Human reply MUST trigger full-thread review & reply
+	userPayload := []byte(`{"action":"create","type":"Comment","data":{"id":"c2","issueId":"iss-5","body":"資料庫用 TiDB JSON 欄位存，API 放 laravel-api"}}`)
+	userReq := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(userPayload))
+	userReq.Header.Set("Linear-Signature", signBody(userPayload, "my-secret"))
+	userRec := httptest.NewRecorder()
+	h.Routes().ServeHTTP(userRec, userReq)
+	if userRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on user reply, got %d", userRec.Code)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async comment reply review")
+	}
+
+	lin.mu.Lock()
+	defer lin.mu.Unlock()
+	if len(lin.comments) != 1 || !bytes.Contains([]byte(lin.comments[0]), []byte(orchestrator.BotCommentMarker)) {
+		t.Fatalf("expected 1 tagged AI reply comment, got %+v", lin.comments)
 	}
 }

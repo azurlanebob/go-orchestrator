@@ -11,12 +11,13 @@ import (
 )
 
 type Ticket struct {
-	ID          string
-	Identifier  string
-	TeamID      string
-	Title       string
-	Description string
-	URL         string
+	ID                string
+	Identifier        string
+	TeamID            string
+	Title             string
+	Description       string
+	URL               string
+	DiscussionHistory string
 }
 
 type ReviewResult struct {
@@ -51,17 +52,21 @@ func NewOpenAICompatibleReviewer(baseURL, apiKey, model string) *OpenAICompatibl
 
 func (r *OpenAICompatibleReviewer) ReviewTicket(ctx context.Context, ticket Ticket) (ReviewResult, error) {
 	systemPrompt := `你是資深雲原生微服務 Tech Lead（負責技術棧：Laravel Swoole、Go WebSocket、Vue 3、TiDB、Redis Sentinel、Cloudflare R2）。
-請審查使用者在 Linear 建立的開發需求單是否包含足夠的工程實作細節（例如：目標服務、API 路徑/參數、資料表/欄位關聯、驗收標準）。
+請審查使用者在 Linear 建立或持續討論中的開發需求單是否已包含足夠的工程實作細節（例如：目標服務、API 路徑/參數、資料表/欄位關聯、驗收標準）。
+若已有歷史討論留言，請針對使用者最新回覆做延伸回應：已被回答的問題不要重複追問；若細節已足以動工，請設 sufficient=true 並整理清楚的實作步驟。
 請嚴格只回傳一個合法 JSON 物件，不要加 Markdown 程式碼區塊，格式如下：
 {
   "sufficient": true 或 false,
-  "summary": "1-2句繁體中文技術評估摘要",
-  "missing_details": ["若資訊不足，列出具體需要補充的問題清單（繁體中文）"],
-  "suggested_plan": ["若資訊充足，列出 2-4 個簡明開發實作步驟（繁體中文）"]
+  "summary": "1-3句繁體中文技術評估與回覆摘要",
+  "missing_details": ["若仍有待確認細節，列出具體問題清單（繁體中文）"],
+  "suggested_plan": ["若資訊已充足，列出 2-4 個簡明開發實作步驟（繁體中文）"]
 }`
 
-	userPrompt := fmt.Sprintf("Ticket: %s\n標題: %s\n內容描述:\n%s",
+	userPrompt := fmt.Sprintf("Ticket: %s\n標題: %s\n原始描述:\n%s",
 		ticket.Identifier, ticket.Title, fallbackDesc(ticket.Description))
+	if strings.TrimSpace(ticket.DiscussionHistory) != "" {
+		userPrompt += "\n\n歷史討論串（由舊到新）：\n" + ticket.DiscussionHistory
+	}
 
 	body, err := json.Marshal(map[string]any{
 		"model":       r.model,

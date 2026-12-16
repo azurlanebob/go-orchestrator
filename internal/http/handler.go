@@ -67,7 +67,12 @@ type linearWebhookPayload struct {
 		Title       string `json:"title"`
 		Description string `json:"description"`
 		BranchName  string `json:"branchName"`
-		State       struct {
+		IssueID     string `json:"issueId"`
+		Body        string `json:"body"`
+		Issue       struct {
+			ID string `json:"id"`
+		} `json:"issue"`
+		State struct {
 			ID   string `json:"id"`
 			Name string `json:"name"`
 			Type string `json:"type"`
@@ -133,6 +138,25 @@ func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 				h.logger.Error("linear_webhook.async_review_failed", "issue", ticket.Identifier, "error", err.Error())
 			}
 		}()
+	}
+
+	// Stage 1b: User replied in Linear comments -> async multi-turn AI PM review (ignoring bot comments)
+	if payload.Type == "Comment" && payload.Action == "create" {
+		issueID := payload.Data.IssueID
+		if issueID == "" {
+			issueID = payload.Data.Issue.ID
+		}
+		if issueID != "" && !orchestrator.IsBotComment(payload.Data.Body) {
+			commentBody := payload.Data.Body
+			parentTrace := trace.ContextWithSpanContext(context.Background(), span.SpanContext())
+			go func() {
+				bgCtx, cancel := context.WithTimeout(parentTrace, 45*time.Second)
+				defer cancel()
+				if err := h.orch.HandleIssueComment(bgCtx, issueID, commentBody); err != nil && h.logger != nil {
+					h.logger.Error("linear_webhook.async_comment_failed", "issue_id", issueID, "error", err.Error())
+				}
+			}()
+		}
 	}
 
 	// Stage 2: Issue transitioned to "In Progress" -> enqueue into Redis Sentinel for Antigravity Auto-Dev

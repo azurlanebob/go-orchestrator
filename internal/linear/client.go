@@ -10,11 +10,33 @@ import (
 	"time"
 )
 
+// CommentItem represents a single comment in a Linear issue discussion thread.
+type CommentItem struct {
+	ID        string
+	Body      string
+	Author    string
+	CreatedAt string
+}
+
+// IssueDetails holds full issue metadata and chronological comments for multi-turn review.
+type IssueDetails struct {
+	ID          string
+	Identifier  string
+	TeamID      string
+	Title       string
+	Description string
+	URL         string
+	StateName   string
+	StateType   string
+	Comments    []CommentItem
+}
+
 // Client isolates Linear GraphQL API calls behind an interface.
 type Client interface {
 	AddComment(ctx context.Context, issueID, body string) error
 	FindStateID(ctx context.Context, teamID string, preferredNames ...string) (stateID string, matchedName string, err error)
 	UpdateIssueState(ctx context.Context, issueID, stateID string) error
+	GetIssueWithComments(ctx context.Context, issueID string) (IssueDetails, error)
 }
 
 type GraphQLClient struct {
@@ -103,6 +125,82 @@ func (c *GraphQLClient) UpdateIssueState(ctx context.Context, issueID, stateID s
 		"input": map[string]any{"stateId": stateID},
 	})
 	return err
+}
+
+func (c *GraphQLClient) GetIssueWithComments(ctx context.Context, issueID string) (IssueDetails, error) {
+	const query = `
+		query($id: String!) {
+			issue(id: $id) {
+				id
+				identifier
+				title
+				description
+				url
+				team { id }
+				state { name type }
+				comments(first: 30) {
+					nodes {
+						id
+						body
+						createdAt
+						user { name }
+					}
+				}
+			}
+		}
+	`
+	raw, err := c.do(ctx, query, map[string]any{"id": issueID})
+	if err != nil {
+		return IssueDetails{}, err
+	}
+	var resp struct {
+		Issue struct {
+			ID          string `json:"id"`
+			Identifier  string `json:"identifier"`
+			Title       string `json:"title"`
+			Description string `json:"description"`
+			URL         string `json:"url"`
+			Team        struct {
+				ID string `json:"id"`
+			} `json:"team"`
+			State struct {
+				Name string `json:"name"`
+				Type string `json:"type"`
+			} `json:"state"`
+			Comments struct {
+				Nodes []struct {
+					ID        string `json:"id"`
+					Body      string `json:"body"`
+					CreatedAt string `json:"createdAt"`
+					User      struct {
+						Name string `json:"name"`
+					} `json:"user"`
+				} `json:"nodes"`
+			} `json:"comments"`
+		} `json:"issue"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return IssueDetails{}, err
+	}
+	out := IssueDetails{
+		ID:          resp.Issue.ID,
+		Identifier:  resp.Issue.Identifier,
+		TeamID:      resp.Issue.Team.ID,
+		Title:       resp.Issue.Title,
+		Description: resp.Issue.Description,
+		URL:         resp.Issue.URL,
+		StateName:   resp.Issue.State.Name,
+		StateType:   resp.Issue.State.Type,
+	}
+	for _, n := range resp.Issue.Comments.Nodes {
+		out.Comments = append(out.Comments, CommentItem{
+			ID:        n.ID,
+			Body:      n.Body,
+			Author:    n.User.Name,
+			CreatedAt: n.CreatedAt,
+		})
+	}
+	return out, nil
 }
 
 func (c *GraphQLClient) do(ctx context.Context, query string, variables map[string]any) (json.RawMessage, error) {

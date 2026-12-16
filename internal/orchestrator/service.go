@@ -51,6 +51,85 @@ func NewService(
 	}
 }
 
+const BotCommentMarker = "<!-- ai-orchestrator-bot -->"
+
+// IsBotComment detects comments authored by this orchestrator or Antigravity auto-dev to prevent infinite loops.
+func IsBotComment(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return true
+	}
+	if strings.Contains(trimmed, BotCommentMarker) {
+		return true
+	}
+	botPrefixes := []string{
+		"### ✅ AI Orchestrator",
+		"### 🤖 AI Orchestrator",
+		"### 🚀 Antigravity 自動開發",
+	}
+	for _, p := range botPrefixes {
+		if strings.HasPrefix(trimmed, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// HandleIssueComment processes a human reply on a Linear issue by loading the full thread and re-reviewing.
+func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentBody string) error {
+	if IsBotComment(commentBody) {
+		return nil
+	}
+
+	ctx, span := orchTracer.Start(ctx, "orchestrator.handle_comment", trace.WithSpanKind(trace.SpanKindInternal))
+	defer span.End()
+	span.SetAttributes(attribute.String("linear.issue_id", issueID))
+
+	issue, err := s.linear.GetIssueWithComments(ctx, issueID)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	if issue.ID == "" {
+		return nil
+	}
+	span.SetAttributes(
+		attribute.String("linear.identifier", issue.Identifier),
+		attribute.String("linear.state_type", issue.StateType),
+	)
+
+	// Skip PM re-review once an issue is already In Progress, Done, or Canceled.
+	switch strings.ToLower(issue.StateType) {
+	case "started", "completed", "canceled":
+		if s.logger != nil {
+			s.logger.Info("orchestrator.comment_skipped_state", "issue", issue.Identifier, "state", issue.StateName)
+		}
+		return nil
+	}
+
+	var hist strings.Builder
+	for _, c := range issue.Comments {
+		role := "使用者"
+		if IsBotComment(c.Body) {
+			role = "AI Orchestrator"
+		}
+		body := strings.TrimSpace(strings.ReplaceAll(c.Body, BotCommentMarker, ""))
+		hist.WriteString(fmt.Sprintf("[%s]: %s\n---\n", role, body))
+	}
+
+	ticket := reviewer.Ticket{
+		ID:                issue.ID,
+		Identifier:        issue.Identifier,
+		TeamID:            issue.TeamID,
+		Title:             issue.Title,
+		Description:       issue.Description,
+		URL:               issue.URL,
+		DiscussionHistory: hist.String(),
+	}
+	return s.ReviewCreatedIssue(ctx, ticket)
+}
+
 // EnqueueInProgressIssue pushes a Stage-2 development task to Redis Sentinel Queue when a Linear issue moves to "In Progress".
 func (s *Service) EnqueueInProgressIssue(ctx context.Context, task queue.DevTask) (bool, error) {
 	ctx, span := orchTracer.Start(ctx, "orchestrator.enqueue_in_progress", trace.WithSpanKind(trace.SpanKindInternal))
@@ -78,8 +157,8 @@ func (s *Service) EnqueueInProgressIssue(ctx context.Context, task queue.DevTask
 	if branchHint == "" {
 		branchHint = "feature/" + strings.ToLower(task.Identifier)
 	}
-	comment := fmt.Sprintf("### 🚀 Antigravity 自動開發已排入佇列\n\n- **任務單號**：`%s` — %s\n- **佇列系統**：Redis Sentinel (`azurlane:dev:queue`)\n- **安全護欄**：Antigravity 領單後將建立分支 `%s`，於容器內完成測試並發起 Pull Request（絕不直推 `main` 或異動正式環境）。",
-		task.Identifier, task.Title, branchHint)
+	comment := fmt.Sprintf("### 🚀 Antigravity 自動開發已排入佇列\n\n- **任務單號**：`%s` — %s\n- **佇列系統**：Redis Sentinel (`azurlane:dev:queue`)\n- **安全護欄**：Antigravity 領單後將建立分支 `%s`，於容器內完成測試並發起 Pull Request（絕不直推 `main` 或異動正式環境）。\n\n%s",
+		task.Identifier, task.Title, branchHint, BotCommentMarker)
 
 	if err := s.linear.AddComment(ctx, task.IssueID, comment); err != nil && s.logger != nil {
 		s.logger.Warn("linear.enqueue_comment_failed", "issue", task.Identifier, "error", err.Error())
@@ -198,5 +277,6 @@ func formatComment(res reviewer.ReviewResult, readyState, fallbackState string) 
 			}
 		}
 	}
+	sb.WriteString("\n" + BotCommentMarker)
 	return sb.String()
 }
