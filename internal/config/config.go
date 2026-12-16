@@ -36,6 +36,7 @@ type Config struct {
 	RedisMasterName          string
 	RedisPassword            string
 	DevQueueKey              string
+	PMReviewMode             string
 }
 
 func Load() Config {
@@ -107,6 +108,7 @@ func Load() Config {
 		RedisMasterName:          getEnv("REDIS_MASTER_NAME", "mymaster"),
 		RedisPassword:            os.Getenv("REDIS_PASSWORD"),
 		DevQueueKey:              getEnv("DEV_QUEUE_KEY", "azurlane:dev:queue"),
+		PMReviewMode:             strings.ToLower(getEnv("PM_REVIEW_MODE", "queue")),
 	}
 }
 

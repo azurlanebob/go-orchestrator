@@ -43,7 +43,10 @@ func main() {
 	linearClient := linear.NewGraphQLClient(cfg.LinearAPIKey)
 
 	var rev reviewer.TicketReviewer
-	if len(cfg.LLMEndpoints) > 0 {
+	if cfg.PMReviewMode == "queue" {
+		rev = reviewer.HeuristicReviewer{}
+		logger.Info("reviewer.delegated_to_antigravity_queue", "mode", "queue", "free_llm_reserved_for", "go-chat")
+	} else if len(cfg.LLMEndpoints) > 0 {
 		chain := make([]reviewer.NamedReviewer, 0, len(cfg.LLMEndpoints))
 		names := make([]string, 0, len(cfg.LLMEndpoints))
 		for _, ep := range cfg.LLMEndpoints {
@@ -97,6 +100,7 @@ func main() {
 		cfg.LinearFallbackReadyState,
 		logger,
 	)
+	orchSvc.SetPMReviewMode(cfg.PMReviewMode)
 	handler := httpapi.NewHandler(orchSvc, cfg.LinearWebhookSecret, logger)
 
 	srv := &http.Server{

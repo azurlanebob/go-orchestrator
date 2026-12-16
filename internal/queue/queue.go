@@ -11,16 +11,29 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// DevTask represents a Linear issue transitioned to "In Progress" awaiting Antigravity auto-dev.
+// TaskType distinguishes Stage-1 discussion/review tasks from Stage-2 implementation tasks.
+type TaskType string
+
+const (
+	TaskReviewIssue  TaskType = "review_issue"
+	TaskReplyComment TaskType = "reply_comment"
+	TaskAutoDev      TaskType = "auto_dev"
+)
+
+// DevTask represents a Linear event queued for Antigravity to process directly.
 type DevTask struct {
-	IssueID     string `json:"issue_id"`
-	Identifier  string `json:"identifier"`
-	TeamID      string `json:"team_id"`
-	Title       string `json:"title"`
-	Description string `json:"description"`
-	URL         string `json:"url"`
-	BranchName  string `json:"branch_name,omitempty"`
-	EnqueuedAt  string `json:"enqueued_at"`
+	TaskType    TaskType `json:"task_type"`
+	DedupKey    string   `json:"dedup_key,omitempty"`
+	IssueID     string   `json:"issue_id"`
+	Identifier  string   `json:"identifier"`
+	TeamID      string   `json:"team_id"`
+	Title       string   `json:"title"`
+	Description string   `json:"description"`
+	CommentID   string   `json:"comment_id,omitempty"`
+	CommentBody string   `json:"comment_body,omitempty"`
+	URL         string   `json:"url"`
+	BranchName  string   `json:"branch_name,omitempty"`
+	EnqueuedAt  string   `json:"enqueued_at"`
 }
 
 // DevQueue isolates task queueing behind an interface (Redis Sentinel in K8s, in-memory in tests).
@@ -63,8 +76,25 @@ func NewRedisSentinelQueue(masterName string, sentinelAddrs []string, password, 
 	}, nil
 }
 
+func taskDedupToken(task DevTask) string {
+	if task.DedupKey != "" {
+		return task.DedupKey
+	}
+	if task.TaskType == TaskReplyComment && task.CommentID != "" {
+		return fmt.Sprintf("comment:%s", task.CommentID)
+	}
+	t := task.TaskType
+	if t == "" {
+		t = TaskAutoDev
+	}
+	return fmt.Sprintf("%s:%s", t, task.IssueID)
+}
+
 func (q *RedisSentinelQueue) Enqueue(ctx context.Context, task DevTask) (bool, error) {
-	dedupKey := fmt.Sprintf("%s:dedup:%s", q.queueKey, task.IssueID)
+	if task.TaskType == "" {
+		task.TaskType = TaskAutoDev
+	}
+	dedupKey := fmt.Sprintf("%s:dedup:%s", q.queueKey, taskDedupToken(task))
 	ok, err := q.client.SetNX(ctx, dedupKey, task.Identifier, q.dedupTTL).Result()
 	if err != nil {
 		return false, err
@@ -123,13 +153,17 @@ func NewMemoryQueue() *MemoryQueue {
 func (m *MemoryQueue) Enqueue(_ context.Context, task DevTask) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, exists := m.seen[task.IssueID]; exists {
+	if task.TaskType == "" {
+		task.TaskType = TaskAutoDev
+	}
+	token := taskDedupToken(task)
+	if _, exists := m.seen[token]; exists {
 		return false, nil
 	}
 	if task.EnqueuedAt == "" {
 		task.EnqueuedAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	m.seen[task.IssueID] = struct{}{}
+	m.seen[token] = struct{}{}
 	m.items = append(m.items, task)
 	return true, nil
 }

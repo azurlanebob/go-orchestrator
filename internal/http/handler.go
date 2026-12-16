@@ -140,19 +140,20 @@ func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	// Stage 1b: User replied in Linear comments -> async multi-turn AI PM review (ignoring bot comments)
+	// Stage 1b: User replied in Linear comments -> async multi-turn review/queue (ignoring bot comments)
 	if payload.Type == "Comment" && payload.Action == "create" {
 		issueID := payload.Data.IssueID
 		if issueID == "" {
 			issueID = payload.Data.Issue.ID
 		}
 		if issueID != "" && !orchestrator.IsBotComment(payload.Data.Body) {
+			commentID := payload.Data.ID
 			commentBody := payload.Data.Body
 			parentTrace := trace.ContextWithSpanContext(context.Background(), span.SpanContext())
 			go func() {
 				bgCtx, cancel := context.WithTimeout(parentTrace, 45*time.Second)
 				defer cancel()
-				if err := h.orch.HandleIssueComment(bgCtx, issueID, commentBody); err != nil && h.logger != nil {
+				if err := h.orch.HandleIssueComment(bgCtx, issueID, commentID, commentBody); err != nil && h.logger != nil {
 					h.logger.Error("linear_webhook.async_comment_failed", "issue_id", issueID, "error", err.Error())
 				}
 			}()
@@ -162,6 +163,7 @@ func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 	// Stage 2: Issue transitioned to "In Progress" -> enqueue into Redis Sentinel for Antigravity Auto-Dev
 	if payload.Type == "Issue" && payload.Action == "update" && payload.Data.ID != "" && isInProgressTransition(payload) {
 		task := queue.DevTask{
+			TaskType:    queue.TaskAutoDev,
 			IssueID:     payload.Data.ID,
 			Identifier:  payload.Data.Identifier,
 			TeamID:      payload.Data.TeamID,

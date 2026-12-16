@@ -288,3 +288,61 @@ func TestLinearWebhookHandlesUserReplyAndIgnoresBotComments(t *testing.T) {
 		t.Fatalf("expected 1 tagged AI reply comment, got %+v", lin.comments)
 	}
 }
+
+func TestQueueModeDelegatesIssueAndCommentToAntigravityWithoutLLM(t *testing.T) {
+	lin := &mockLinear{
+		issueDetails: linear.IssueDetails{
+			ID:          "iss-5",
+			Identifier:  "BOB-5",
+			TeamID:      "team-1",
+			Title:       "玩家身份卡",
+			Description: "自由技能與被動卡片",
+			StateName:   "Todo",
+			StateType:   "unstarted",
+		},
+	}
+	memQ := queue.NewMemoryQueue()
+	orch := orchestrator.NewService(lin, nil, notifier.NoopNotifier{}, memQ, "Ready for Dev", "Todo", nil)
+	orch.SetPMReviewMode("queue")
+	h := httpapi.NewHandler(orch, "my-secret", nil)
+
+	// 1. Issue create -> enqueued as review_issue (zero LLM calls!)
+	createPayload := []byte(`{"action":"create","type":"Issue","data":{"id":"iss-5","identifier":"BOB-5","teamId":"team-1","title":"玩家身份卡","description":"自由技能"}}`)
+	req1 := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(createPayload))
+	req1.Header.Set("Linear-Signature", signBody(createPayload, "my-secret"))
+	rec1 := httptest.NewRecorder()
+	h.Routes().ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec1.Code)
+	}
+
+	// 2. Human reply comment -> enqueued as reply_comment (zero LLM calls!)
+	commentPayload := []byte(`{"action":"create","type":"Comment","data":{"id":"c-99","issueId":"iss-5","body":"我希望用 JSON 存身份卡"}}`)
+	req2 := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(commentPayload))
+	req2.Header.Set("Linear-Signature", signBody(commentPayload, "my-secret"))
+	rec2 := httptest.NewRecorder()
+	h.Routes().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec2.Code)
+	}
+
+	// Wait for both tasks in queue
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		n, _ := memQ.Length(context.Background())
+		if n == 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	t1, _ := memQ.Pop(context.Background())
+	t2, _ := memQ.Pop(context.Background())
+	if t1 == nil || t2 == nil {
+		t.Fatalf("expected 2 queued tasks for Antigravity, got %v, %v", t1, t2)
+	}
+	types := map[queue.TaskType]bool{t1.TaskType: true, t2.TaskType: true}
+	if !types[queue.TaskReviewIssue] || !types[queue.TaskReplyComment] {
+		t.Fatalf("expected review_issue & reply_comment, got %+v", types)
+	}
+}

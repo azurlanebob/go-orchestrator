@@ -23,6 +23,7 @@ type Service struct {
 	reviewer           reviewer.TicketReviewer
 	notifier           notifier.Notifier
 	devQueue           queue.DevQueue
+	pmReviewMode       string
 	readyState         string
 	fallbackReadyState string
 	logger             *slog.Logger
@@ -45,27 +46,41 @@ func NewService(
 		reviewer:           ticketReviewer,
 		notifier:           notifySink,
 		devQueue:           devQueue,
+		pmReviewMode:       "llm",
 		readyState:         readyState,
 		fallbackReadyState: fallbackReadyState,
 		logger:             logger,
 	}
 }
 
-const BotCommentMarker = "<!-- ai-orchestrator-bot -->"
+// SetPMReviewMode switches Stage-1 review/discussion between "queue" (delegate directly to Antigravity, zero free-LLM usage) and "llm".
+func (s *Service) SetPMReviewMode(mode string) {
+	if strings.EqualFold(strings.TrimSpace(mode), "queue") {
+		s.pmReviewMode = "queue"
+	} else {
+		s.pmReviewMode = "llm"
+	}
+}
 
-// IsBotComment detects comments authored by this orchestrator or Antigravity auto-dev to prevent infinite loops.
+const (
+	BotCommentMarker         = "<!-- ai-orchestrator-bot -->"
+	AntigravityCommentMarker = "<!-- antigravity-agent -->"
+)
+
+// IsBotComment detects comments authored by this orchestrator or Antigravity to prevent infinite loops.
 func IsBotComment(body string) bool {
 	trimmed := strings.TrimSpace(body)
 	if trimmed == "" {
 		return true
 	}
-	if strings.Contains(trimmed, BotCommentMarker) {
+	if strings.Contains(trimmed, BotCommentMarker) || strings.Contains(trimmed, AntigravityCommentMarker) {
 		return true
 	}
 	botPrefixes := []string{
 		"### ✅ AI Orchestrator",
 		"### 🤖 AI Orchestrator",
 		"### 🚀 Antigravity 自動開發",
+		"### 🧠 Antigravity",
 	}
 	for _, p := range botPrefixes {
 		if strings.HasPrefix(trimmed, p) {
@@ -75,15 +90,19 @@ func IsBotComment(body string) bool {
 	return false
 }
 
-// HandleIssueComment processes a human reply on a Linear issue by loading the full thread and re-reviewing.
-func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentBody string) error {
+// HandleIssueComment processes a human reply on a Linear issue.
+// In "queue" mode, delegates directly to Antigravity via Redis Sentinel (zero external LLM calls).
+func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentID, commentBody string) error {
 	if IsBotComment(commentBody) {
 		return nil
 	}
 
 	ctx, span := orchTracer.Start(ctx, "orchestrator.handle_comment", trace.WithSpanKind(trace.SpanKindInternal))
 	defer span.End()
-	span.SetAttributes(attribute.String("linear.issue_id", issueID))
+	span.SetAttributes(
+		attribute.String("linear.issue_id", issueID),
+		attribute.String("orchestrator.pm_review_mode", s.pmReviewMode),
+	)
 
 	issue, err := s.linear.GetIssueWithComments(ctx, issueID)
 	if err != nil {
@@ -108,13 +127,35 @@ func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentBody s
 		return nil
 	}
 
+	if s.pmReviewMode == "queue" {
+		enqueued, err := s.devQueue.Enqueue(ctx, queue.DevTask{
+			TaskType:    queue.TaskReplyComment,
+			IssueID:     issue.ID,
+			Identifier:  issue.Identifier,
+			TeamID:      issue.TeamID,
+			Title:       issue.Title,
+			Description: issue.Description,
+			CommentID:   commentID,
+			CommentBody: commentBody,
+			URL:         issue.URL,
+		})
+		if err != nil {
+			span.RecordError(err)
+			return err
+		}
+		if s.logger != nil {
+			s.logger.Info("orchestrator.comment_queued_for_antigravity", "issue", issue.Identifier, "enqueued", enqueued)
+		}
+		return nil
+	}
+
 	var hist strings.Builder
 	for _, c := range issue.Comments {
 		role := "使用者"
 		if IsBotComment(c.Body) {
 			role = "AI Orchestrator"
 		}
-		body := strings.TrimSpace(strings.ReplaceAll(c.Body, BotCommentMarker, ""))
+		body := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(c.Body, BotCommentMarker, ""), AntigravityCommentMarker, ""))
 		hist.WriteString(fmt.Sprintf("[%s]: %s\n---\n", role, body))
 	}
 
@@ -181,6 +222,7 @@ func (s *Service) DevQueueLength(ctx context.Context) (int64, error) {
 }
 
 // ReviewCreatedIssue runs asynchronously in a background Goroutine after HTTP 200 is returned.
+// In "queue" mode, delegates directly to Antigravity via Redis Sentinel without calling external free LLMs.
 func (s *Service) ReviewCreatedIssue(ctx context.Context, ticket reviewer.Ticket) error {
 	ctx, span := orchTracer.Start(ctx, "orchestrator.review_ticket", trace.WithSpanKind(trace.SpanKindInternal))
 	defer span.End()
@@ -188,7 +230,28 @@ func (s *Service) ReviewCreatedIssue(ctx context.Context, ticket reviewer.Ticket
 		attribute.String("linear.issue_id", ticket.ID),
 		attribute.String("linear.identifier", ticket.Identifier),
 		attribute.String("linear.team_id", ticket.TeamID),
+		attribute.String("orchestrator.pm_review_mode", s.pmReviewMode),
 	)
+
+	if s.pmReviewMode == "queue" {
+		enqueued, err := s.devQueue.Enqueue(ctx, queue.DevTask{
+			TaskType:    queue.TaskReviewIssue,
+			IssueID:     ticket.ID,
+			Identifier:  ticket.Identifier,
+			TeamID:      ticket.TeamID,
+			Title:       ticket.Title,
+			Description: ticket.Description,
+			URL:         ticket.URL,
+		})
+		if err != nil {
+			span.RecordError(err)
+			return err
+		}
+		if s.logger != nil {
+			s.logger.Info("orchestrator.issue_queued_for_antigravity_review", "issue", ticket.Identifier, "enqueued", enqueued)
+		}
+		return nil
+	}
 
 	revCtx, revSpan := orchTracer.Start(ctx, "llm.review_ticket", trace.WithSpanKind(trace.SpanKindClient))
 	res, err := s.reviewer.ReviewTicket(revCtx, ticket)
