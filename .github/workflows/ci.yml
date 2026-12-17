@@ -120,3 +120,51 @@ jobs:
           if ! gh release view "$NEXT_TAG" >/dev/null 2>&1; then
             gh release create "$NEXT_TAG" --generate-notes --title "$NEXT_TAG"
           fi
+
+      - name: Update UAT Manifests for ArgoCD Auto-CD (Never Touches Prod)
+        env:
+          MANIFESTS_PUSH_TOKEN: ${{ secrets.MANIFESTS_PUSH_TOKEN }}
+          IMAGE_NAME: ghcr.io/${{ github.repository }}
+          NEXT_TAG: ${{ steps.semver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MANIFESTS_PUSH_TOKEN:-}" ]; then
+            echo "::notice::MANIFESTS_PUSH_TOKEN secret is not configured yet; skipping automatic UAT manifests update."
+            exit 0
+          fi
+
+          git clone "https://x-access-token:${MANIFESTS_PUSH_TOKEN}@github.com/azurlanebob/manifests.git" /tmp/manifests
+          cd /tmp/manifests
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3; do
+            git pull --rebase origin main
+            python3 - <<'PY'
+          import os, re
+          path = "apps/overlays/uat/kustomization.yaml"
+          image = os.environ["IMAGE_NAME"]
+          tag = os.environ["NEXT_TAG"]
+          with open(path, "r", encoding="utf-8") as f:
+              content = f.read()
+          pattern = rf"(- name:\s*{re.escape(image)}\n\s*newTag:\s*)([^\s\n]+)"
+          updated, count = re.subn(pattern, rf"\g<1>{tag}", content, count=1)
+          if count != 1:
+              raise SystemExit(f"Expected 1 match for {image} in {path}, got {count}")
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(updated)
+          PY
+            if git diff --quiet apps/overlays/uat/kustomization.yaml; then
+              echo "UAT manifest already points to ${IMAGE_NAME}:${NEXT_TAG}"
+              exit 0
+            fi
+            git add apps/overlays/uat/kustomization.yaml
+            git commit -m "chore(uat): bump go-orchestrator to ${NEXT_TAG}"
+            if git push origin main; then
+              echo "Updated UAT manifest to ${IMAGE_NAME}:${NEXT_TAG}"
+              exit 0
+            fi
+            git reset --hard origin/main
+          done
+          echo "::error::Failed to push UAT manifest update after 3 attempts"
+          exit 1
