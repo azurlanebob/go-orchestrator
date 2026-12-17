@@ -107,6 +107,27 @@ func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentID, co
 	issue, err := s.linear.GetIssueWithComments(ctx, issueID)
 	if err != nil {
 		span.RecordError(err)
+		if s.pmReviewMode == "queue" {
+			// Fallback: still enqueue with webhook metadata so transient Linear GraphQL EOFs never drop a user reply.
+			if s.logger != nil {
+				s.logger.Warn("orchestrator.comment_fetch_failed_enqueuing_minimal", "issue_id", issueID, "error", err.Error())
+			}
+			enqueued, qErr := s.devQueue.Enqueue(ctx, queue.DevTask{
+				TaskType:    queue.TaskReplyComment,
+				IssueID:     issueID,
+				CommentID:   commentID,
+				CommentBody: commentBody,
+			})
+			if qErr != nil {
+				span.RecordError(qErr)
+				span.SetStatus(codes.Error, qErr.Error())
+				return qErr
+			}
+			if s.logger != nil {
+				s.logger.Info("orchestrator.comment_queued_for_antigravity", "issue_id", issueID, "enqueued", enqueued, "minimal_fallback", true)
+			}
+			return nil
+		}
 		span.SetStatus(codes.Error, err.Error())
 		return err
 	}

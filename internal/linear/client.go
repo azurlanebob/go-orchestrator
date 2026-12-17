@@ -211,34 +211,64 @@ func (c *GraphQLClient) do(ctx context.Context, query string, variables map[stri
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", c.apiKey)
-	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
+	var lastErr error
+	backoffs := []time.Duration{0, 300 * time.Millisecond, 900 * time.Millisecond}
 
-	var envelope struct {
-		Data   json.RawMessage `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
-		return nil, fmt.Errorf("decode linear response (status %d): %w", resp.StatusCode, err)
-	}
-	if resp.StatusCode >= 400 || len(envelope.Errors) > 0 {
-		msg := fmt.Sprintf("status %d", resp.StatusCode)
-		if len(envelope.Errors) > 0 {
-			msg = envelope.Errors[0].Message
+	for attempt, wait := range backoffs {
+		if wait > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(wait):
+			}
 		}
-		return nil, fmt.Errorf("linear api error: %s", msg)
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", c.apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		if attempt > 0 {
+			// Force a fresh TCP/TLS connection on retry to avoid stale keep-alive EOFs
+			req.Close = true
+		}
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		var envelope struct {
+			Data   json.RawMessage `json:"data"`
+			Errors []struct {
+				Message string `json:"message"`
+			} `json:"errors"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&envelope)
+		_ = resp.Body.Close()
+		if decErr != nil {
+			lastErr = fmt.Errorf("decode linear response (status %d): %w", resp.StatusCode, decErr)
+			if resp.StatusCode >= 500 || resp.StatusCode == 0 {
+				continue
+			}
+			return nil, lastErr
+		}
+		if resp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("linear api transient status %d", resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode >= 400 || len(envelope.Errors) > 0 {
+			msg := fmt.Sprintf("status %d", resp.StatusCode)
+			if len(envelope.Errors) > 0 {
+				msg = envelope.Errors[0].Message
+			}
+			return nil, fmt.Errorf("linear api error: %s", msg)
+		}
+		return envelope.Data, nil
 	}
-	return envelope.Data, nil
+
+	return nil, lastErr
 }
