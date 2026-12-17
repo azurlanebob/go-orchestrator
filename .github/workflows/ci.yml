@@ -76,6 +76,7 @@ jobs:
           fi
 
           echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=${LAST_TAG:-}" >> "$GITHUB_OUTPUT"
           echo "already_tagged=false" >> "$GITHUB_OUTPUT"
           echo "Next SemVer tag: $NEXT_TAG (previous: ${LAST_TAG:-none})"
 
@@ -111,6 +112,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEXT_TAG: ${{ steps.semver.outputs.tag }}
+          PREV_TAG: ${{ steps.semver.outputs.prev_tag }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -118,7 +120,16 @@ jobs:
           git tag -a "$NEXT_TAG" -m "Release $NEXT_TAG"
           git push origin "$NEXT_TAG"
           if ! gh release view "$NEXT_TAG" >/dev/null 2>&1; then
-            gh release create "$NEXT_TAG" --generate-notes --title "$NEXT_TAG"
+            if [ -n "${PREV_TAG:-}" ]; then
+              COMMIT_LIST="$(git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD")"
+            else
+              COMMIT_LIST="$(git log --no-merges -n 30 --pretty=format:'- %s (%h)' HEAD)"
+            fi
+            if [ -z "$COMMIT_LIST" ]; then
+              COMMIT_LIST="$(git log -n 5 --pretty=format:'- %s (%h)' HEAD)"
+            fi
+            NOTES="### 📝 本版變更紀錄（Commits）"$'\n'"${COMMIT_LIST}"
+            gh release create "$NEXT_TAG" --title "$NEXT_TAG" --notes "$NOTES" --generate-notes
           fi
 
       - name: Update UAT Manifests for ArgoCD Auto-CD (Never Touches Prod)
