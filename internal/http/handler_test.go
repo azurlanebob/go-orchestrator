@@ -372,3 +372,124 @@ func TestQueueModeDelegatesIssueAndCommentToAntigravityWithoutLLM(t *testing.T) 
 		t.Fatalf("expected In Progress human comment to be queued, got %+v", t3)
 	}
 }
+
+func TestLinearWebhookIgnoresBacklogDraftsAndReviewsOnTodoTransition(t *testing.T) {
+	lin := &mockLinear{
+		issueDetails: linear.IssueDetails{
+			ID:          "iss-draft",
+			Identifier:  "BOB-99",
+			TeamID:      "team-1",
+			Title:       "草案想法",
+			Description: "先寫在 Backlog 備忘",
+			StateName:   "Backlog",
+			StateType:   "backlog",
+		},
+	}
+	memQ := queue.NewMemoryQueue()
+	orch := orchestrator.NewService(lin, nil, notifier.NoopNotifier{}, memQ, "Ready for Dev", "Todo", nil)
+	orch.SetPMReviewMode("queue")
+	h := httpapi.NewHandler(orch, "my-secret", nil)
+
+	send := func(payload []byte) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(payload))
+		req.Header.Set("Linear-Signature", signBody(payload, "my-secret"))
+		rec := httptest.NewRecorder()
+		h.Routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+	}
+
+	// 1. Issue created in Backlog MUST be ignored (zero queue enqueue, zero tokens)
+	send([]byte(`{
+		"action":"create",
+		"type":"Issue",
+		"url":"https://linear.app/bobchen/issue/BOB-99/draft",
+		"data":{
+			"id":"iss-draft",
+			"identifier":"BOB-99",
+			"teamId":"team-1",
+			"title":"草案想法",
+			"description":"先寫在 Backlog 備忘",
+			"state":{"id":"st-backlog","name":"Backlog","type":"backlog"}
+		}
+	}`))
+
+	// 2. Editing description while still in Backlog MUST be ignored
+	send([]byte(`{
+		"action":"update",
+		"type":"Issue",
+		"url":"https://linear.app/bobchen/issue/BOB-99/draft",
+		"data":{
+			"id":"iss-draft",
+			"identifier":"BOB-99",
+			"teamId":"team-1",
+			"title":"草案想法 v2",
+			"description":"補充草案細節",
+			"state":{"id":"st-backlog","name":"Backlog","type":"backlog"}
+		},
+		"updatedFrom":{"description":"先寫在 Backlog 備忘"}
+	}`))
+
+	// 3. Comment on a Backlog issue MUST be ignored
+	send([]byte(`{
+		"action":"create",
+		"type":"Comment",
+		"data":{"id":"c-draft-1","issueId":"iss-draft","body":"自己補記一段想法"}
+	}`))
+
+	time.Sleep(100 * time.Millisecond)
+	if n, _ := memQ.Length(context.Background()); n != 0 {
+		t.Fatalf("expected Backlog create/edit/comment to enqueue 0 tasks, got %d", n)
+	}
+
+	// 4. Moving the issue from Backlog -> Todo MUST enqueue review_issue for discussion
+	send([]byte(`{
+		"action":"update",
+		"type":"Issue",
+		"url":"https://linear.app/bobchen/issue/BOB-99/draft",
+		"data":{
+			"id":"iss-draft",
+			"identifier":"BOB-99",
+			"teamId":"team-1",
+			"title":"草案想法 v2",
+			"description":"補充草案細節",
+			"state":{"id":"st-todo","name":"Todo","type":"unstarted"}
+		},
+		"updatedFrom":{"stateId":"st-backlog"}
+	}`))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if n, _ := memQ.Length(context.Background()); n == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	task, _ := memQ.Pop(context.Background())
+	if task == nil || task.TaskType != queue.TaskReviewIssue || task.Identifier != "BOB-99" {
+		t.Fatalf("expected review_issue task on Backlog->Todo transition, got %+v", task)
+	}
+
+	// 5. Editing title/description while already in Todo (no stateId change) MUST NOT re-enqueue review_issue
+	send([]byte(`{
+		"action":"update",
+		"type":"Issue",
+		"url":"https://linear.app/bobchen/issue/BOB-99/draft",
+		"data":{
+			"id":"iss-draft",
+			"identifier":"BOB-99",
+			"teamId":"team-1",
+			"title":"草案想法 v3",
+			"description":"微調標題",
+			"state":{"id":"st-todo","name":"Todo","type":"unstarted"}
+		},
+		"updatedFrom":{"title":"草案想法 v2"}
+	}`))
+	time.Sleep(80 * time.Millisecond)
+	if n, _ := memQ.Length(context.Background()); n != 0 {
+		t.Fatalf("expected non-state update in Todo to enqueue 0 tasks, got %d", n)
+	}
+}

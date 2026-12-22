@@ -139,12 +139,13 @@ func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentID, co
 		attribute.String("linear.state_type", issue.StateType),
 	)
 
-	// Skip comment handling only once an issue is Done or Canceled.
-	// Comments on "In Progress" / "In Review" issues are forwarded to Antigravity (e.g. CI failures or PR review feedback).
-	switch strings.ToLower(issue.StateType) {
-	case "completed", "canceled":
+	// Skip comment handling for Backlog drafts, or once an issue is Done, Canceled, or Duplicate.
+	// Comments on "Todo" / "In Progress" / "In Review" issues are forwarded to Antigravity (e.g. spec discussion, CI failures, or PR feedback).
+	stateType := strings.ToLower(strings.TrimSpace(issue.StateType))
+	if stateType == "backlog" || stateType == "completed" || stateType == "canceled" || stateType == "duplicate" ||
+		strings.EqualFold(strings.TrimSpace(issue.StateName), "Backlog") {
 		if s.logger != nil {
-			s.logger.Info("orchestrator.comment_skipped_state", "issue", issue.Identifier, "state", issue.StateName)
+			s.logger.Info("orchestrator.comment_skipped_state", "issue", issue.Identifier, "state", issue.StateName, "state_type", issue.StateType)
 		}
 		return nil
 	}

@@ -70,7 +70,12 @@ type linearWebhookPayload struct {
 		IssueID     string `json:"issueId"`
 		Body        string `json:"body"`
 		Issue       struct {
-			ID string `json:"id"`
+			ID    string `json:"id"`
+			State struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+				Type string `json:"type"`
+			} `json:"state"`
 		} `json:"issue"`
 		State struct {
 			ID   string `json:"id"`
@@ -120,8 +125,39 @@ func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 		attribute.String("linear.identifier", payload.Data.Identifier),
 	)
 
-	// Stage 1: Issue created -> async AI PM review & comment
+	// Stage 1a: Issue created -> async AI PM review & comment (skip Backlog drafts and closed states)
 	if payload.Type == "Issue" && payload.Action == "create" && payload.Data.ID != "" {
+		if isIgnoredIssueCreateState(payload.Data.State.Name, payload.Data.State.Type) {
+			span.SetAttributes(attribute.String("linear.skipped_state", payload.Data.State.Name))
+			if h.logger != nil {
+				h.logger.Info("linear_webhook.issue_create_skipped_state",
+					"issue", payload.Data.Identifier,
+					"state", payload.Data.State.Name,
+					"state_type", payload.Data.State.Type,
+				)
+			}
+		} else {
+			ticket := reviewer.Ticket{
+				ID:          payload.Data.ID,
+				Identifier:  payload.Data.Identifier,
+				TeamID:      payload.Data.TeamID,
+				Title:       payload.Data.Title,
+				Description: payload.Data.Description,
+				URL:         payload.URL,
+			}
+			parentTrace := trace.ContextWithSpanContext(context.Background(), span.SpanContext())
+			go func() {
+				bgCtx, cancel := context.WithTimeout(parentTrace, 45*time.Second)
+				defer cancel()
+				if err := h.orch.ReviewCreatedIssue(bgCtx, ticket); err != nil && h.logger != nil {
+					h.logger.Error("linear_webhook.async_review_failed", "issue", ticket.Identifier, "error", err.Error())
+				}
+			}()
+		}
+	}
+
+	// Stage 1a': Issue transitioned to "Todo" (e.g. promoted from Backlog draft) -> async AI PM review & discussion
+	if payload.Type == "Issue" && payload.Action == "update" && payload.Data.ID != "" && isTodoTransition(payload) {
 		ticket := reviewer.Ticket{
 			ID:          payload.Data.ID,
 			Identifier:  payload.Data.Identifier,
@@ -135,18 +171,22 @@ func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 			bgCtx, cancel := context.WithTimeout(parentTrace, 45*time.Second)
 			defer cancel()
 			if err := h.orch.ReviewCreatedIssue(bgCtx, ticket); err != nil && h.logger != nil {
-				h.logger.Error("linear_webhook.async_review_failed", "issue", ticket.Identifier, "error", err.Error())
+				h.logger.Error("linear_webhook.async_todo_review_failed", "issue", ticket.Identifier, "error", err.Error())
 			}
 		}()
 	}
 
-	// Stage 1b: User replied in Linear comments -> async multi-turn review/queue (ignoring bot comments)
+	// Stage 1b: User replied in Linear comments -> async multi-turn review/queue (ignoring bot comments and Backlog drafts)
 	if payload.Type == "Comment" && payload.Action == "create" {
 		issueID := payload.Data.IssueID
 		if issueID == "" {
 			issueID = payload.Data.Issue.ID
 		}
-		if issueID != "" && !orchestrator.IsBotComment(payload.Data.Body) {
+		if isBacklogState(payload.Data.Issue.State.Name, payload.Data.Issue.State.Type) {
+			if h.logger != nil {
+				h.logger.Info("linear_webhook.comment_skipped_backlog", "issue_id", issueID)
+			}
+		} else if issueID != "" && !orchestrator.IsBotComment(payload.Data.Body) {
 			commentID := payload.Data.ID
 			commentBody := payload.Data.Body
 			parentTrace := trace.ContextWithSpanContext(context.Background(), span.SpanContext())
@@ -187,6 +227,34 @@ func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 		"type":     payload.Type,
 		"action":   payload.Action,
 	})
+}
+
+func isBacklogState(stateName, stateType string) bool {
+	return strings.EqualFold(strings.TrimSpace(stateType), "backlog") ||
+		strings.EqualFold(strings.TrimSpace(stateName), "Backlog")
+}
+
+func isIgnoredIssueCreateState(stateName, stateType string) bool {
+	if isBacklogState(stateName, stateType) {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(stateType)) {
+	case "completed", "canceled", "duplicate":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTodoTransition(p linearWebhookPayload) bool {
+	if p.UpdatedFrom == nil {
+		return false
+	}
+	if _, changed := p.UpdatedFrom["stateId"]; !changed {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(p.Data.State.Name), "Todo") ||
+		strings.EqualFold(strings.TrimSpace(p.Data.State.Type), "unstarted")
 }
 
 func isInProgressTransition(p linearWebhookPayload) bool {
