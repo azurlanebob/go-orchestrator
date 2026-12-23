@@ -29,7 +29,7 @@ func TestFallbackReviewerFailsOverOn429AndRespectsCooldown(t *testing.T) {
 
 	router := reviewer.NewFallbackReviewer([]reviewer.NamedReviewer{
 		{Name: "groq", Model: "qwen/qwen3.8-27b", Reviewer: reviewer.NewOpenAICompatibleReviewer(primarySrv.URL, "k1", "qwen/qwen3.8-27b")},
-		{Name: "gptproto", Model: "gpt-4o-mini", Reviewer: reviewer.NewOpenAICompatibleReviewer(secondarySrv.URL, "k2", "gpt-4o-mini")},
+		{Name: "openrouter", Model: "google/gemma-4-31b-it:free", Reviewer: reviewer.NewOpenAICompatibleReviewer(secondarySrv.URL, "k2", "google/gemma-4-31b-it:free")},
 	}, 0, nil)
 
 	ticket := reviewer.Ticket{ID: "id-1", Identifier: "BOB-1", Title: "NPC 背包系統", Description: "完整規格"}
