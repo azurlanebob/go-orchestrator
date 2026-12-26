@@ -29,8 +29,9 @@ type DevTask struct {
 	TeamID      string   `json:"team_id"`
 	Title       string   `json:"title"`
 	Description string   `json:"description"`
-	CommentID   string   `json:"comment_id,omitempty"`
-	CommentBody string   `json:"comment_body,omitempty"`
+	CommentID       string   `json:"comment_id,omitempty"`
+	ParentCommentID string   `json:"parent_comment_id,omitempty"`
+	CommentBody     string   `json:"comment_body,omitempty"`
 	URL         string   `json:"url"`
 	BranchName  string   `json:"branch_name,omitempty"`
 	EnqueuedAt  string   `json:"enqueued_at"`

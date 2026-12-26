@@ -68,7 +68,11 @@ type linearWebhookPayload struct {
 		Description string `json:"description"`
 		BranchName  string `json:"branchName"`
 		IssueID     string `json:"issueId"`
+		ParentID    string `json:"parentId"`
 		Body        string `json:"body"`
+		Parent      struct {
+			ID string `json:"id"`
+		} `json:"parent"`
 		Issue       struct {
 			ID    string `json:"id"`
 			State struct {
@@ -188,12 +192,16 @@ func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if issueID != "" && !orchestrator.IsBotComment(payload.Data.Body) {
 			commentID := payload.Data.ID
+			parentCommentID := strings.TrimSpace(payload.Data.ParentID)
+			if parentCommentID == "" {
+				parentCommentID = strings.TrimSpace(payload.Data.Parent.ID)
+			}
 			commentBody := payload.Data.Body
 			parentTrace := trace.ContextWithSpanContext(context.Background(), span.SpanContext())
 			go func() {
 				bgCtx, cancel := context.WithTimeout(parentTrace, 45*time.Second)
 				defer cancel()
-				if err := h.orch.HandleIssueComment(bgCtx, issueID, commentID, commentBody); err != nil && h.logger != nil {
+				if err := h.orch.HandleIssueComment(bgCtx, issueID, commentID, parentCommentID, commentBody); err != nil && h.logger != nil {
 					h.logger.Error("linear_webhook.async_comment_failed", "issue_id", issueID, "error", err.Error())
 				}
 			}()
