@@ -92,9 +92,14 @@ func IsBotComment(body string) bool {
 
 // HandleIssueComment processes a human reply on a Linear issue.
 // In "queue" mode, delegates directly to Antigravity via Redis Sentinel (zero external LLM calls).
-func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentID, commentBody string) error {
+func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentID, parentCommentID, commentBody string) error {
 	if IsBotComment(commentBody) {
 		return nil
+	}
+
+	resolvedParentID := strings.TrimSpace(parentCommentID)
+	if resolvedParentID == "" {
+		resolvedParentID = strings.TrimSpace(commentID)
 	}
 
 	ctx, span := orchTracer.Start(ctx, "orchestrator.handle_comment", trace.WithSpanKind(trace.SpanKindInternal))
@@ -113,10 +118,11 @@ func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentID, co
 				s.logger.Warn("orchestrator.comment_fetch_failed_enqueuing_minimal", "issue_id", issueID, "error", err.Error())
 			}
 			enqueued, qErr := s.devQueue.Enqueue(ctx, queue.DevTask{
-				TaskType:    queue.TaskReplyComment,
-				IssueID:     issueID,
-				CommentID:   commentID,
-				CommentBody: commentBody,
+				TaskType:        queue.TaskReplyComment,
+				IssueID:         issueID,
+				CommentID:       commentID,
+				ParentCommentID: resolvedParentID,
+				CommentBody:     commentBody,
 			})
 			if qErr != nil {
 				span.RecordError(qErr)
@@ -152,15 +158,16 @@ func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentID, co
 
 	if s.pmReviewMode == "queue" {
 		enqueued, err := s.devQueue.Enqueue(ctx, queue.DevTask{
-			TaskType:    queue.TaskReplyComment,
-			IssueID:     issue.ID,
-			Identifier:  issue.Identifier,
-			TeamID:      issue.TeamID,
-			Title:       issue.Title,
-			Description: issue.Description,
-			CommentID:   commentID,
-			CommentBody: commentBody,
-			URL:         issue.URL,
+			TaskType:        queue.TaskReplyComment,
+			IssueID:         issue.ID,
+			Identifier:      issue.Identifier,
+			TeamID:          issue.TeamID,
+			Title:           issue.Title,
+			Description:     issue.Description,
+			CommentID:       commentID,
+			ParentCommentID: resolvedParentID,
+			CommentBody:     commentBody,
+			URL:             issue.URL,
 		})
 		if err != nil {
 			span.RecordError(err)

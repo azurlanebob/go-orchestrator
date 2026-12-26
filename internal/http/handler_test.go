@@ -351,7 +351,7 @@ func TestQueueModeDelegatesIssueAndCommentToAntigravityWithoutLLM(t *testing.T) 
 	lin.issueDetails.StateName = "In Progress"
 	lin.issueDetails.StateType = "started"
 	lin.mu.Unlock()
-	inProgComment := []byte(`{"action":"create","type":"Comment","data":{"id":"c-100","issueId":"iss-5","body":"CI 失敗了，幫我檢查一下"}}`)
+	inProgComment := []byte(`{"action":"create","type":"Comment","data":{"id":"c-100","parentId":"c-root-42","issueId":"iss-5","body":"CI 失敗了，幫我檢查一下"}}`)
 	req3 := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(inProgComment))
 	req3.Header.Set("Linear-Signature", signBody(inProgComment, "my-secret"))
 	rec3 := httptest.NewRecorder()
@@ -368,8 +368,15 @@ func TestQueueModeDelegatesIssueAndCommentToAntigravityWithoutLLM(t *testing.T) 
 		time.Sleep(20 * time.Millisecond)
 	}
 	t3, _ := memQ.Pop(context.Background())
-	if t3 == nil || t3.TaskType != queue.TaskReplyComment || t3.CommentID != "c-100" {
-		t.Fatalf("expected In Progress human comment to be queued, got %+v", t3)
+	if t3 == nil || t3.TaskType != queue.TaskReplyComment || t3.CommentID != "c-100" || t3.ParentCommentID != "c-root-42" {
+		t.Fatalf("expected In Progress human comment to be queued with parent_comment_id=c-root-42, got %+v", t3)
+	}
+
+	// Verify top-level comment falls back parent_comment_id to its own comment_id
+	for _, tk := range []*queue.DevTask{t1, t2} {
+		if tk.TaskType == queue.TaskReplyComment && tk.ParentCommentID != "c-99" {
+			t.Fatalf("expected top-level comment parent_comment_id=c-99, got %+v", tk)
+		}
 	}
 }
 
