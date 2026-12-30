@@ -18,23 +18,26 @@ const (
 	TaskReviewIssue  TaskType = "review_issue"
 	TaskReplyComment TaskType = "reply_comment"
 	TaskAutoDev      TaskType = "auto_dev"
+	TaskArchiveIssue TaskType = "archive_issue"
 )
 
 // DevTask represents a Linear event queued for Antigravity to process directly.
 type DevTask struct {
-	TaskType    TaskType `json:"task_type"`
-	DedupKey    string   `json:"dedup_key,omitempty"`
-	IssueID     string   `json:"issue_id"`
-	Identifier  string   `json:"identifier"`
-	TeamID      string   `json:"team_id"`
-	Title       string   `json:"title"`
-	Description string   `json:"description"`
+	TaskType        TaskType `json:"task_type"`
+	DedupKey        string   `json:"dedup_key,omitempty"`
+	IssueID         string   `json:"issue_id"`
+	Identifier      string   `json:"identifier"`
+	TeamID          string   `json:"team_id"`
+	Title           string   `json:"title"`
+	Description     string   `json:"description"`
+	IssueState      string   `json:"issue_state,omitempty"`
+	IssueStateType  string   `json:"issue_state_type,omitempty"`
 	CommentID       string   `json:"comment_id,omitempty"`
 	ParentCommentID string   `json:"parent_comment_id,omitempty"`
 	CommentBody     string   `json:"comment_body,omitempty"`
-	URL         string   `json:"url"`
-	BranchName  string   `json:"branch_name,omitempty"`
-	EnqueuedAt  string   `json:"enqueued_at"`
+	URL             string   `json:"url"`
+	BranchName      string   `json:"branch_name,omitempty"`
+	EnqueuedAt      string   `json:"enqueued_at"`
 }
 
 // DevQueue isolates task queueing behind an interface (Redis Sentinel in K8s, in-memory in tests).
@@ -83,6 +86,10 @@ func taskDedupToken(task DevTask) string {
 	}
 	if task.TaskType == TaskReplyComment && task.CommentID != "" {
 		return fmt.Sprintf("comment:%s", task.CommentID)
+	}
+	if task.TaskType == TaskArchiveIssue {
+		// Allow re-archiving if an issue is reopened and closed again later in the same day.
+		return fmt.Sprintf("archive:%s:%d", task.IssueID, time.Now().UTC().Unix()/60)
 	}
 	t := task.TaskType
 	if t == "" {

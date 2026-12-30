@@ -500,3 +500,67 @@ func TestLinearWebhookIgnoresBacklogDraftsAndReviewsOnTodoTransition(t *testing.
 		t.Fatalf("expected non-state update in Todo to enqueue 0 tasks, got %d", n)
 	}
 }
+
+func TestLinearWebhookEnqueuesArchiveIssueOnDoneAndCanceled(t *testing.T) {
+	memQ := queue.NewMemoryQueue()
+	lin := &mockLinear{}
+	orch := orchestrator.NewService(lin, slowReviewer{}, notifier.NoopNotifier{}, memQ, "Ready for Dev", "Todo", nil)
+	orch.SetPMReviewMode("queue")
+	h := httpapi.NewHandler(orch, "my-secret", nil)
+
+	send := func(body []byte) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(body))
+		req.Header.Set("Linear-Signature", signBody(body, "my-secret"))
+		rec := httptest.NewRecorder()
+		h.Routes().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	send([]byte(`{
+		"action":"update",
+		"type":"Issue",
+		"url":"https://linear.app/bobchen/issue/BOB-53/admin",
+		"data":{
+			"id":"iss-53",
+			"identifier":"BOB-53",
+			"teamId":"team-1",
+			"title":"Admin 後台",
+			"state":{"id":"st-done","name":"Done","type":"completed"}
+		},
+		"updatedFrom":{"stateId":"st-review"}
+	}`))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if n, _ := memQ.Length(context.Background()); n == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	task, _ := memQ.Pop(context.Background())
+	if task == nil || task.TaskType != queue.TaskArchiveIssue || task.Identifier != "BOB-53" || task.IssueState != "Done" {
+		t.Fatalf("expected archive_issue task for BOB-53, got %+v", task)
+	}
+
+	// Non-state edit while already Done must NOT enqueue archive_issue
+	send([]byte(`{
+		"action":"update",
+		"type":"Issue",
+		"data":{
+			"id":"iss-53",
+			"identifier":"BOB-53",
+			"teamId":"team-1",
+			"title":"Admin 後台 v2",
+			"state":{"id":"st-done","name":"Done","type":"completed"}
+		},
+		"updatedFrom":{"title":"Admin 後台"}
+	}`))
+	time.Sleep(80 * time.Millisecond)
+	if n, _ := memQ.Length(context.Background()); n != 0 {
+		t.Fatalf("expected non-state update in Done to enqueue 0 tasks, got %d", n)
+	}
+}
