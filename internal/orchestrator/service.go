@@ -164,6 +164,8 @@ func (s *Service) HandleIssueComment(ctx context.Context, issueID, commentID, pa
 			TeamID:          issue.TeamID,
 			Title:           issue.Title,
 			Description:     issue.Description,
+			IssueState:      issue.StateName,
+			IssueStateType:  issue.StateType,
 			CommentID:       commentID,
 			ParentCommentID: resolvedParentID,
 			CommentBody:     commentBody,
@@ -241,6 +243,19 @@ func (s *Service) EnqueueInProgressIssue(ctx context.Context, task queue.DevTask
 		s.logger.Info("orchestrator.dev_task_enqueued", "issue", task.Identifier, "title", task.Title)
 	}
 	return true, nil
+}
+
+// EnqueueArchiveIssue pushes a zero-LLM archive signal to Redis Sentinel Queue when a Linear issue transitions to Done/Canceled/Duplicate.
+func (s *Service) EnqueueArchiveIssue(ctx context.Context, task queue.DevTask) (bool, error) {
+	task.TaskType = queue.TaskArchiveIssue
+	enqueued, err := s.devQueue.Enqueue(ctx, task)
+	if err != nil {
+		return false, err
+	}
+	if s.logger != nil {
+		s.logger.Info("orchestrator.archive_issue_enqueued", "issue", task.Identifier, "state", task.IssueState, "enqueued", enqueued)
+	}
+	return enqueued, nil
 }
 
 func (s *Service) PopDevTask(ctx context.Context) (*queue.DevTask, error) {

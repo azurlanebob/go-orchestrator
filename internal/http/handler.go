@@ -211,14 +211,16 @@ func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 	// Stage 2: Issue transitioned to "In Progress" -> enqueue into Redis Sentinel for Antigravity Auto-Dev
 	if payload.Type == "Issue" && payload.Action == "update" && payload.Data.ID != "" && isInProgressTransition(payload) {
 		task := queue.DevTask{
-			TaskType:    queue.TaskAutoDev,
-			IssueID:     payload.Data.ID,
-			Identifier:  payload.Data.Identifier,
-			TeamID:      payload.Data.TeamID,
-			Title:       payload.Data.Title,
-			Description: payload.Data.Description,
-			URL:         payload.URL,
-			BranchName:  payload.Data.BranchName,
+			TaskType:       queue.TaskAutoDev,
+			IssueID:        payload.Data.ID,
+			Identifier:     payload.Data.Identifier,
+			TeamID:         payload.Data.TeamID,
+			Title:          payload.Data.Title,
+			Description:    payload.Data.Description,
+			IssueState:     payload.Data.State.Name,
+			IssueStateType: payload.Data.State.Type,
+			URL:            payload.URL,
+			BranchName:     payload.Data.BranchName,
 		}
 		parentTrace := trace.ContextWithSpanContext(context.Background(), span.SpanContext())
 		go func() {
@@ -226,6 +228,28 @@ func (h *Handler) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 			defer cancel()
 			if _, err := h.orch.EnqueueInProgressIssue(bgCtx, task); err != nil && h.logger != nil {
 				h.logger.Error("linear_webhook.async_enqueue_failed", "issue", task.Identifier, "error", err.Error())
+			}
+		}()
+	}
+
+	// Stage 4: Issue transitioned to Done / Canceled / Duplicate -> enqueue zero-LLM archive signal for Antigravity sidebar cleanup
+	if payload.Type == "Issue" && payload.Action == "update" && payload.Data.ID != "" && isClosedTransition(payload) {
+		task := queue.DevTask{
+			TaskType:       queue.TaskArchiveIssue,
+			IssueID:        payload.Data.ID,
+			Identifier:     payload.Data.Identifier,
+			TeamID:         payload.Data.TeamID,
+			Title:          payload.Data.Title,
+			IssueState:     payload.Data.State.Name,
+			IssueStateType: payload.Data.State.Type,
+			URL:            payload.URL,
+		}
+		parentTrace := trace.ContextWithSpanContext(context.Background(), span.SpanContext())
+		go func() {
+			bgCtx, cancel := context.WithTimeout(parentTrace, 20*time.Second)
+			defer cancel()
+			if _, err := h.orch.EnqueueArchiveIssue(bgCtx, task); err != nil && h.logger != nil {
+				h.logger.Error("linear_webhook.async_archive_enqueue_failed", "issue", task.Identifier, "error", err.Error())
 			}
 		}()
 	}
@@ -274,6 +298,24 @@ func isInProgressTransition(p linearWebhookPayload) bool {
 	}
 	return strings.EqualFold(strings.TrimSpace(p.Data.State.Name), "In Progress") ||
 		strings.EqualFold(strings.TrimSpace(p.Data.State.Type), "started")
+}
+
+func isClosedTransition(p linearWebhookPayload) bool {
+	if p.UpdatedFrom == nil {
+		return false
+	}
+	if _, changed := p.UpdatedFrom["stateId"]; !changed {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Data.State.Type)) {
+	case "completed", "canceled", "duplicate":
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Data.State.Name)) {
+	case "done", "canceled", "cancelled", "duplicate":
+		return true
+	}
+	return false
 }
 
 func (h *Handler) handleDevQueueStatus(w http.ResponseWriter, r *http.Request) {
